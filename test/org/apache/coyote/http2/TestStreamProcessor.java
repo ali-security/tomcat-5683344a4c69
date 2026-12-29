@@ -23,8 +23,14 @@ import java.io.PrintWriter;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import javax.servlet.AsyncContext;
+import javax.servlet.AsyncEvent;
+import javax.servlet.AsyncListener;
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
@@ -36,8 +42,11 @@ import org.junit.Test;
 import org.apache.catalina.Context;
 import org.apache.catalina.Wrapper;
 import org.apache.catalina.connector.Connector;
+import org.apache.catalina.connector.Request;
+import org.apache.catalina.connector.Response;
 import org.apache.catalina.connector.ResponseFacade;
 import org.apache.catalina.startup.Tomcat;
+import org.apache.catalina.valves.ValveBase;
 import org.apache.coyote.UpgradeProtocol;
 import org.apache.tomcat.util.compat.JrePlatform;
 import org.apache.tomcat.util.http.FastHttpDateFormat;
@@ -798,6 +807,223 @@ public class TestStreamProcessor extends Http2TestBase {
             resp.setContentType("text/plain");
 
             resp.getWriter().write("OK");
+        }
+    }
+
+
+    @Test
+    public void testRequestAndResponseReusedAfterCleanCompletion() throws Exception {
+        CoyoteRequestRecordingValve valve = startRequestAndResponseReuseTest(new AsyncComplete());
+
+        sendGetRequest(3, "/async");
+        readFramesUntil("3-EndOfStream");
+
+        org.apache.coyote.Request coyoteRequest = valve.getCoyoteRequest("/async");
+        waitForRecycle(coyoteRequest);
+
+        // The stream ended cleanly so the request and response should be re-used by the next stream
+        Assert.assertSame(coyoteRequest, getCoyoteRequestForNewStream(valve, 5));
+    }
+
+
+    @Test
+    public void testRequestAndResponseNotReusedAfterAsyncTimeout() throws Exception {
+        CoyoteRequestRecordingValve valve = startRequestAndResponseReuseTest(new AsyncNoEnd());
+
+        sendGetRequest(3, "/async");
+        // The async timeout triggers an error response
+        readFramesUntil("3-EndOfStream");
+        Assert.assertTrue(output.getTrace(), output.getTrace().contains("3-Header-[:status]-[500]"));
+
+        org.apache.coyote.Request coyoteRequest = valve.getCoyoteRequest("/async");
+        waitForRecycle(coyoteRequest);
+
+        // An application thread may still be using the request and response so they must not be re-used
+        Assert.assertNotSame(coyoteRequest, getCoyoteRequestForNewStream(valve, 5));
+    }
+
+
+    @Test
+    public void testRequestAndResponseNotReusedAfterAsyncError() throws Exception {
+        AsyncWriteUntilError asyncServlet = new AsyncWriteUntilError();
+        CoyoteRequestRecordingValve valve = startRequestAndResponseReuseTest(asyncServlet);
+
+        sendGetRequest(3, "/async");
+        // Wait for the application thread to start writing the response body
+        readFramesUntil("3-Body-");
+
+        // Reset the stream so the next write by the application thread fails
+        sendRst(3, Http2Error.CANCEL.getCode());
+
+        Assert.assertTrue(asyncServlet.awaitError());
+
+        org.apache.coyote.Request coyoteRequest = valve.getCoyoteRequest("/async");
+        waitForRecycle(coyoteRequest);
+
+        // An application thread may still be using the request and response so they must not be re-used
+        Assert.assertNotSame(coyoteRequest, getCoyoteRequestForNewStream(valve, 5));
+    }
+
+
+    private CoyoteRequestRecordingValve startRequestAndResponseReuseTest(HttpServlet asyncServlet) throws Exception {
+        enableHttp2();
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctxt = getProgrammaticRootContext();
+        CoyoteRequestRecordingValve valve = new CoyoteRequestRecordingValve();
+        ctxt.getPipeline().addValve(valve);
+        Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
+        ctxt.addServletMapping("/simple", "simple");
+        ctxt.addServletMapping("/next/*", "simple");
+        Wrapper w = Tomcat.addServlet(ctxt, "async", asyncServlet);
+        w.setAsyncSupported(true);
+        ctxt.addServletMapping("/async", "async");
+
+        tomcat.start();
+
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        return valve;
+    }
+
+
+    private void sendGetRequest(int streamId, String path) throws IOException {
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        buildGetRequest(frameHeader, headersPayload, null, streamId, path);
+        writeFrame(frameHeader, headersPayload);
+    }
+
+
+    private void readFramesUntil(String expected) throws Exception {
+        while (!output.getTrace().contains(expected)) {
+            parser.readFrame();
+        }
+    }
+
+
+    private org.apache.coyote.Request getCoyoteRequestForNewStream(CoyoteRequestRecordingValve valve, int streamId)
+            throws Exception {
+        String path = "/next/" + streamId;
+        sendGetRequest(streamId, path);
+        readFramesUntil(streamId + "-EndOfStream");
+        org.apache.coyote.Request coyoteRequest = valve.getCoyoteRequest(path);
+        Assert.assertNotNull(coyoteRequest);
+        return coyoteRequest;
+    }
+
+
+    private static void waitForRecycle(org.apache.coyote.Request coyoteRequest) throws InterruptedException {
+        Assert.assertNotNull(coyoteRequest);
+        // The request is recycled once the StreamProcessor has finished processing the stream
+        int count = 0;
+        while (!coyoteRequest.method().isNull() && count < 200) {
+            Thread.sleep(50);
+            count++;
+        }
+        Assert.assertTrue(coyoteRequest.method().isNull());
+    }
+
+
+    private static final class CoyoteRequestRecordingValve extends ValveBase {
+
+        private final Map<String,org.apache.coyote.Request> coyoteRequests = new ConcurrentHashMap<>();
+
+        CoyoteRequestRecordingValve() {
+            super(true);
+        }
+
+        @Override
+        public void invoke(Request request, Response response) throws IOException, ServletException {
+            coyoteRequests.putIfAbsent(request.getRequestURI(), request.getCoyoteRequest());
+            getNext().invoke(request, response);
+        }
+
+        org.apache.coyote.Request getCoyoteRequest(String uri) {
+            return coyoteRequests.get(uri);
+        }
+    }
+
+
+    private static final class AsyncNoEnd extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse response)
+                throws ServletException, IOException {
+            // Neither complete() nor dispatch() is called so the request will time out
+            AsyncContext asyncContext = request.startAsync();
+            asyncContext.setTimeout(500);
+        }
+    }
+
+
+    private static final class AsyncWriteUntilError extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final transient CountDownLatch errorLatch = new CountDownLatch(1);
+
+        boolean awaitError() throws InterruptedException {
+            return errorLatch.await(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        protected void doGet(HttpServletRequest request, final HttpServletResponse response)
+                throws ServletException, IOException {
+
+            final AsyncContext asyncContext = request.startAsync();
+            asyncContext.addListener(new AsyncListener() {
+
+                @Override
+                public void onComplete(AsyncEvent event) throws IOException {
+                    // NO-OP
+                }
+
+                @Override
+                public void onTimeout(AsyncEvent event) throws IOException {
+                    // NO-OP
+                }
+
+                @Override
+                public void onError(AsyncEvent event) throws IOException {
+                    errorLatch.countDown();
+                    event.getAsyncContext().complete();
+                }
+
+                @Override
+                public void onStartAsync(AsyncEvent event) throws IOException {
+                    // NO-OP
+                }
+            });
+
+            asyncContext.start(new Runnable() {
+
+                @Override
+                public void run() {
+                    try {
+                        response.setContentType("text/plain");
+                        response.setCharacterEncoding("UTF-8");
+                        PrintWriter pw = response.getWriter();
+                        // Keep writing until the client resets the stream
+                        for (int i = 0; i < 100; i++) {
+                            pw.println("OK");
+                            pw.flush();
+                            if (pw.checkError()) {
+                                return;
+                            }
+                            Thread.sleep(100);
+                        }
+                    } catch (IOException | InterruptedException e) {
+                        // Expect async error handling to clean-up
+                    }
+                }
+            });
         }
     }
 }

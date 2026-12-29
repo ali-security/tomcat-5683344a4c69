@@ -3105,4 +3105,56 @@ public class TestAsyncContextImpl extends TomcatBaseTest {
             }
         }
     }
+
+
+    @Test
+    public void testErrorOnContainerThreadAfterStartAsync() throws Exception {
+        resetTracker();
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = getProgrammaticRootContext();
+        Wrapper w = Tomcat.addServlet(ctx, "async", new StartAsyncThenThrowServlet());
+        w.setAsyncSupported(true);
+        ctx.addServletMapping("/async", "async");
+
+        tomcat.start();
+
+        int rc = -1;
+        try {
+            rc = getUrl("http://localhost:" + getPort() + "/async", new ByteChunk(), null);
+        } catch (IOException ioe) {
+            // This may happen if test fails. Output the exception in case it is
+            // useful and let asserts handle the failure
+            ioe.printStackTrace();
+        }
+
+        // The async error handling should generate an error response
+        Assert.assertEquals(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, rc);
+
+        // Request may complete before listener has finished processing so wait
+        // up to 5 seconds for the right response
+        String expectedTrack = "doGet-onError-onComplete-";
+        int count = 0;
+        while (!expectedTrack.equals(getTrack()) && count < 100) {
+            Thread.sleep(50);
+            count++;
+        }
+        Assert.assertEquals(expectedTrack, getTrack());
+    }
+
+
+    private static class StartAsyncThenThrowServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
+            track("doGet-");
+            AsyncContext ctx = req.startAsync();
+            // Listener does not call complete() or dispatch() for the error
+            ctx.addListener(new TrackingListener(false, false, null));
+            // Error on the container thread before service() exits
+            throw new ServletException("Testing async error handling");
+        }
+    }
 }
